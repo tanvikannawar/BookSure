@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "./api";
 
 type Seat = {
@@ -22,7 +22,8 @@ type Hold = {
 type Booking = {
   booking_id: string;
   event_id: number;
-  status: string;
+  event_title?: string;
+  status: "confirmed" | "cancelled";
   payment_mode: string;
   total: number;
   currency: string;
@@ -58,8 +59,8 @@ export default function SeatPicker({
   const [now, setNow] = useState(Date.now());
   const [refreshVersion, setRefreshVersion] = useState(0);
 
-  // Refresh availability every five seconds.
-  // Pause polling while a reservation or checkout is processing.
+  const writeInProgress = useRef(false);
+
   useEffect(() => {
     if (busy) return;
 
@@ -82,7 +83,12 @@ export default function SeatPicker({
 
         const data: Seat[] = await response.json();
 
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          writeInProgress.current
+        ) {
+          return;
+        }
 
         setSeats(data);
         setMapError("");
@@ -115,18 +121,12 @@ export default function SeatPicker({
 
     return () => {
       controller.abort();
-
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, [eventId, refreshVersion, busy]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
 
@@ -163,7 +163,7 @@ export default function SeatPicker({
 
   function toggleSeat(seat: Seat) {
     if (
-      busy ||
+      writeInProgress.current ||
       holdActive ||
       checkoutUncertain ||
       booking !== null ||
@@ -179,9 +179,7 @@ export default function SeatPicker({
         return current.filter((id) => id !== seat.id);
       }
 
-      if (current.length >= 8) {
-        return current;
-      }
+      if (current.length >= 8) return current;
 
       return [...current, seat.id];
     });
@@ -190,7 +188,7 @@ export default function SeatPicker({
   async function reserveSeats() {
     if (
       selectedIds.length === 0 ||
-      busy ||
+      writeInProgress.current ||
       holdActive ||
       checkoutUncertain ||
       booking !== null
@@ -200,6 +198,7 @@ export default function SeatPicker({
 
     const requestedIds = [...selectedIds];
 
+    writeInProgress.current = true;
     setBusy(true);
     setError("");
     setHold(null);
@@ -209,9 +208,7 @@ export default function SeatPicker({
         `/events/${eventId}/holds`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             seat_ids: requestedIds,
           }),
@@ -221,9 +218,7 @@ export default function SeatPicker({
       const data = await response.json();
 
       if (!response.ok) {
-        if (response.status === 409) {
-          setSelectedIds([]);
-        }
+        if (response.status === 409) setSelectedIds([]);
 
         throw new Error(
           response.status === 401
@@ -249,14 +244,16 @@ export default function SeatPicker({
       );
     } catch (error) {
       setError(
-        error instanceof TypeError
-          ? "Connection interrupted. The reservation result is unknown. " +
+        error instanceof TypeError ||
+        error instanceof SyntaxError
+          ? "The reservation result could not be confirmed. " +
             "Check availability before trying again."
           : error instanceof Error
             ? error.message
             : "Unable to reserve seats."
       );
     } finally {
+      writeInProgress.current = false;
       setBusy(false);
       setRefreshVersion((current) => current + 1);
     }
@@ -265,13 +262,14 @@ export default function SeatPicker({
   async function checkout() {
     if (
       hold === null ||
-      busy ||
+      writeInProgress.current ||
       booking !== null ||
       (!holdActive && !checkoutUncertain)
     ) {
       return;
     }
 
+    writeInProgress.current = true;
     setBusy(true);
     setError("");
 
@@ -280,9 +278,7 @@ export default function SeatPicker({
         `/events/${eventId}/checkout`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             hold_token: hold.hold_token,
           }),
@@ -312,9 +308,20 @@ export default function SeatPicker({
 
       const confirmedBooking: Booking = data;
 
-      setBooking(confirmedBooking);
       setCheckoutUncertain(false);
       setSelectedIds([]);
+
+      if (confirmedBooking.status === "cancelled") {
+        setBooking(null);
+        setHold(null);
+        setError(
+          "This booking was already cancelled. " +
+            "Choose available seats to create a new reservation."
+        );
+        return;
+      }
+
+      setBooking(confirmedBooking);
 
       setSeats((current) =>
         current.map((seat) =>
@@ -325,23 +332,20 @@ export default function SeatPicker({
       );
     } catch {
       setCheckoutUncertain(true);
-
       setError(
         "The checkout result could not be confirmed. " +
-        "Keep this panel open and click Retry checkout. " +
-        "It will reuse the same reservation token."
+          "Keep this panel open and click Retry checkout. " +
+          "It will reuse the same reservation token."
       );
     } finally {
+      writeInProgress.current = false;
       setBusy(false);
       setRefreshVersion((current) => current + 1);
     }
   }
 
   return (
-    <section
-      className="seat-panel"
-      aria-labelledby="seat-heading"
-    >
+    <section className="seat-panel" aria-labelledby="seat-heading">
       <div className="section-heading">
         <div>
           <p className="eyebrow">CHOOSE YOUR SPOT</p>
@@ -358,20 +362,14 @@ export default function SeatPicker({
         </button>
       </div>
 
-      {loading && (
-        <p role="status">Loading seats…</p>
-      )}
+      {loading && <p role="status">Loading seats…</p>}
 
       {mapError && (
-        <p className="error" role="alert">
-          {mapError}
-        </p>
+        <p className="error" role="alert">{mapError}</p>
       )}
 
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <p className="error" role="alert">{error}</p>
       )}
 
       {!loading && seats.length === 0 && !mapError && (
@@ -388,8 +386,7 @@ export default function SeatPicker({
                 {seats
                   .filter((seat) => seat.row_label === row)
                   .map((seat) => {
-                    const selected =
-                      selectedIds.includes(seat.id);
+                    const selected = selectedIds.includes(seat.id);
 
                     const mine =
                       holdActive &&
@@ -432,9 +429,7 @@ export default function SeatPicker({
                           checkoutUncertain ||
                           booking !== null
                         }
-                        aria-label={
-                          `Seat ${label}, ${description}`
-                        }
+                        aria-label={`Seat ${label}, ${description}`}
                         aria-pressed={selected || mine}
                         onClick={() => toggleSeat(seat)}
                       >
@@ -454,28 +449,15 @@ export default function SeatPicker({
           {booking ? (
             <div className="hold-success" role="status">
               <h3>Booking confirmed!</h3>
-
-              <p>{title}</p>
-
+              <p>{booking.event_title || title}</p>
+              <p>Seats: {booking.seat_labels.join(", ")}</p>
               <p>
-                Seats: {booking.seat_labels.join(", ")}
+                Total: {formatMoney(booking.total, booking.currency)}
               </p>
-
-              <p>
-                Total:{" "}
-                {formatMoney(
-                  booking.total,
-                  booking.currency
-                )}
-              </p>
-
               <p className="booking-reference">
                 Booking ID: {booking.booking_id}
               </p>
-
-              <p>
-                Simulated payment only. No money was charged.
-              </p>
+              <p>Simulated payment only. No money was charged.</p>
             </div>
           ) : hold && (holdActive || checkoutUncertain) ? (
             <div className="hold-success">
@@ -485,9 +467,7 @@ export default function SeatPicker({
                   : "Seats reserved for you"}
               </h3>
 
-              <p>
-                Seats: {hold.seat_labels.join(", ")}
-              </p>
+              <p>Seats: {hold.seat_labels.join(", ")}</p>
 
               <p>
                 Reservation total:{" "}
@@ -495,8 +475,7 @@ export default function SeatPicker({
               </p>
 
               <p>
-                Hold time remaining:{" "}
-                <strong>{countdown}</strong>
+                Hold time remaining: <strong>{countdown}</strong>
               </p>
 
               <button
@@ -513,8 +492,8 @@ export default function SeatPicker({
               </button>
 
               <p>
-                No real payment is processed. Checkout currently
-                uses the event’s current database price.
+                No real payment is processed. Your reservation total
+                is fixed until this hold expires.
               </p>
 
               <p>
@@ -536,7 +515,6 @@ export default function SeatPicker({
               >
                 <p>
                   <strong>Selected seats: </strong>
-
                   {selectedSeats.length
                     ? selectedSeats
                         .map(
@@ -550,9 +528,7 @@ export default function SeatPicker({
                 <p>
                   <strong>
                     Estimated total:{" "}
-                    {formatMoney(
-                      selectedSeats.length * price
-                    )}
+                    {formatMoney(selectedSeats.length * price)}
                   </strong>
                 </p>
               </div>
@@ -573,13 +549,12 @@ export default function SeatPicker({
                   Boolean(mapError)
                 }
               >
-                {busy
-                  ? "Reserving…"
-                  : "Reserve selected seats"}
+                {busy ? "Reserving…" : "Reserve selected seats"}
               </button>
 
               <p className="seat-help">
                 Select up to 8 seats. Reservations last 5 minutes.
+                The final reservation total comes from the server.
               </p>
             </>
           )}

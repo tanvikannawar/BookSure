@@ -35,6 +35,8 @@ CREATE TABLE seat_holds (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TIMESTAMPTZ NOT NULL,
     user_id UUID REFERENCES users(id),
+    unit_price INTEGER CHECK (unit_price >= 0),
+    currency VARCHAR(3),
     CHECK (expires_at > created_at)
 );
 

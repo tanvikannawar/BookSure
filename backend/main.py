@@ -13,8 +13,8 @@ from database import engine
 
 app = FastAPI(
     title="BookSure API",
-    description="Backend for the BookSure event ticket booking platform.",
-    version="0.3.0",
+    description="Event reservations, booking and cancellation.",
+    version="0.4.0",
 )
 
 app.add_middleware(
@@ -31,8 +31,6 @@ app.add_middleware(
 app.include_router(auth_router)
 
 
-# Request models
-
 PositiveSeatId = Annotated[int, Field(strict=True, gt=0)]
 
 
@@ -47,7 +45,7 @@ class CheckoutRequest(BaseModel):
     hold_token: UUID
 
 
-# Helper functions
+# Helpers
 
 def lock_event_seats(connection, event_id, seat_ids):
     query = text("""
@@ -69,11 +67,39 @@ def lock_event_seats(connection, event_id, seat_ids):
         },
     ).mappings().all()
 
+
+def ensure_seats_not_booked(connection, seat_ids):
+    query = text("""
+        SELECT seat_id
+        FROM booking_seats
+        WHERE seat_id IN :seat_ids
+    """).bindparams(
+        bindparam("seat_ids", expanding=True)
+    )
+
+    booked = connection.execute(
+        query,
+        {"seat_ids": seat_ids},
+    ).first()
+
+    if booked is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="One or more seats are already booked",
+        )
+
+
 def booking_response(connection, booking):
     details = connection.execute(
         text("""
             SELECT
+                b.id,
+                b.event_id,
                 b.status,
+                b.total,
+                b.currency,
+                b.payment_mode,
+                b.created_at,
                 b.cancelled_at,
                 e.title AS event_title,
                 e.date AS event_date,
@@ -108,17 +134,17 @@ def booking_response(connection, booking):
     ).mappings().all()
 
     return {
-        "booking_id": str(booking["id"]),
-        "event_id": booking["event_id"],
+        "booking_id": str(details["id"]),
+        "event_id": details["event_id"],
         "event_title": details["event_title"],
         "event_date": details["event_date"],
         "event_venue": details["event_venue"],
         "event_city": details["event_city"],
         "status": details["status"],
-        "payment_mode": booking["payment_mode"],
-        "total": booking["total"],
-        "currency": booking["currency"],
-        "created_at": booking["created_at"],
+        "payment_mode": details["payment_mode"],
+        "total": details["total"],
+        "currency": details["currency"],
+        "created_at": details["created_at"],
         "cancelled_at": details["cancelled_at"],
         "seat_ids": [seat["id"] for seat in seats],
         "seat_labels": [
@@ -127,7 +153,8 @@ def booking_response(connection, booking):
         ],
     }
 
-# Basic endpoints
+
+# Public endpoints
 
 @app.get("/")
 def root():
@@ -138,8 +165,6 @@ def root():
 def health():
     return {"status": "healthy"}
 
-
-# Public event endpoints
 
 @app.get("/events", tags=["Events"])
 def list_events():
@@ -184,11 +209,7 @@ def get_event(event_id: int):
 def list_event_seats(event_id: int):
     with engine.connect() as connection:
         event_exists = connection.execute(
-            text("""
-                SELECT id
-                FROM events
-                WHERE id = :event_id
-            """),
+            text("SELECT id FROM events WHERE id = :event_id"),
             {"event_id": event_id},
         ).scalar_one_or_none()
 
@@ -206,17 +227,13 @@ def list_event_seats(event_id: int):
                     s.row_label,
                     s.seat_number,
                     CASE
-                        WHEN bs.seat_id IS NOT NULL
-                            THEN 'booked'
-                        WHEN h.expires_at > clock_timestamp()
-                            THEN 'held'
+                        WHEN bs.seat_id IS NOT NULL THEN 'booked'
+                        WHEN h.expires_at > clock_timestamp() THEN 'held'
                         ELSE 'available'
                     END AS status
                 FROM seats AS s
-                LEFT JOIN seat_holds AS h
-                    ON h.seat_id = s.id
-                LEFT JOIN booking_seats AS bs
-                    ON bs.seat_id = s.id
+                LEFT JOIN seat_holds AS h ON h.seat_id = s.id
+                LEFT JOIN booking_seats AS bs ON bs.seat_id = s.id
                 WHERE s.event_id = :event_id
                 ORDER BY s.row_label, s.seat_number
             """),
@@ -226,7 +243,7 @@ def list_event_seats(event_id: int):
         return [dict(row) for row in result.mappings()]
 
 
-# Authenticated reservations
+# Reservations
 
 @app.post(
     "/events/{event_id}/holds",
@@ -248,13 +265,14 @@ def reserve_seats(
 
     hold_token = uuid4()
 
-    # All holds succeed together, or the transaction rolls back.
     with engine.begin() as connection:
+        # Protect the price while copying it into the reservation.
         event = connection.execute(
             text("""
                 SELECT id, price, currency
                 FROM events
                 WHERE id = :event_id
+                FOR SHARE
             """),
             {"event_id": event_id},
         ).mappings().first()
@@ -265,7 +283,6 @@ def reserve_seats(
                 detail="Event not found",
             )
 
-        # Lock requested seats in a consistent order.
         seats = lock_event_seats(
             connection,
             event_id,
@@ -278,26 +295,8 @@ def reserve_seats(
                 detail="One or more seats do not belong to this event",
             )
 
-        booked_query = text("""
-            SELECT seat_id
-            FROM booking_seats
-            WHERE seat_id IN :seat_ids
-        """).bindparams(
-            bindparam("seat_ids", expanding=True)
-        )
+        ensure_seats_not_booked(connection, seat_ids)
 
-        booked_seat = connection.execute(
-            booked_query,
-            {"seat_ids": seat_ids},
-        ).first()
-
-        if booked_seat is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="One or more seats are already booked",
-            )
-
-        # Read the database time after acquiring seat locks.
         now = connection.execute(
             text("SELECT clock_timestamp()")
         ).scalar_one()
@@ -308,25 +307,21 @@ def reserve_seats(
             reserved_id = connection.execute(
                 text("""
                     INSERT INTO seat_holds (
-                        seat_id,
-                        hold_token,
-                        created_at,
-                        expires_at,
-                        user_id
+                        seat_id, hold_token, created_at,
+                        expires_at, user_id, unit_price, currency
                     )
                     VALUES (
-                        :seat_id,
-                        :hold_token,
-                        :now,
-                        :expires_at,
-                        :user_id
+                        :seat_id, :hold_token, :now,
+                        :expires_at, :user_id, :unit_price, :currency
                     )
                     ON CONFLICT (seat_id) DO UPDATE
                     SET
                         hold_token = EXCLUDED.hold_token,
                         created_at = EXCLUDED.created_at,
                         expires_at = EXCLUDED.expires_at,
-                        user_id = EXCLUDED.user_id
+                        user_id = EXCLUDED.user_id,
+                        unit_price = EXCLUDED.unit_price,
+                        currency = EXCLUDED.currency
                     WHERE seat_holds.expires_at <= :now
                     RETURNING seat_id
                 """),
@@ -336,6 +331,8 @@ def reserve_seats(
                     "now": now,
                     "expires_at": expires_at,
                     "user_id": user["id"],
+                    "unit_price": event["price"],
+                    "currency": event["currency"],
                 },
             ).scalar_one_or_none()
 
@@ -372,7 +369,7 @@ def reserve_seats(
     return response
 
 
-# Authenticated simulated checkout
+# Simulated checkout
 
 @app.post(
     "/events/{event_id}/checkout",
@@ -384,7 +381,7 @@ def checkout(
     user=Depends(get_current_user),
 ):
     with engine.begin() as connection:
-        # Serialize checkout attempts using the same hold token.
+        # Serialize checkout requests using the same hold token.
         connection.execute(
             text("""
                 SELECT pg_advisory_xact_lock(
@@ -396,17 +393,13 @@ def checkout(
 
         existing_booking = connection.execute(
             text("""
-                SELECT
-                    id, event_id, total, currency,
-                    payment_mode, created_at, user_id
+                SELECT id, event_id, user_id
                 FROM bookings
                 WHERE hold_token = :hold_token
             """),
             {"hold_token": request.hold_token},
         ).mappings().first()
 
-        # A repeated successful checkout returns the same booking,
-        # but only to the account that owns it.
         if existing_booking is not None:
             if (
                 existing_booking["event_id"] != event_id
@@ -417,22 +410,14 @@ def checkout(
                     detail="Reservation not found for this account",
                 )
 
-            return booking_response(
-                connection,
-                existing_booking,
-            )
+            return booking_response(connection, existing_booking)
 
-        event = connection.execute(
-            text("""
-                SELECT id, price, currency
-                FROM events
-                WHERE id = :event_id
-                FOR SHARE
-            """),
+        event_exists = connection.execute(
+            text("SELECT id FROM events WHERE id = :event_id"),
             {"event_id": event_id},
-        ).mappings().first()
+        ).scalar_one_or_none()
 
-        if event is None:
+        if event_exists is None:
             raise HTTPException(
                 status_code=404,
                 detail="Event not found",
@@ -466,114 +451,126 @@ def checkout(
                 ),
             )
 
-        # Use the same seat locks as the reservation endpoint.
         seats = lock_event_seats(
             connection,
             event_id,
             seat_ids,
         )
 
-        # Recheck ownership and expiry after acquiring locks.
+        now = connection.execute(
+            text("SELECT clock_timestamp()")
+        ).scalar_one()
+
         active_holds = connection.execute(
             text("""
-                SELECT h.seat_id
+                SELECT h.seat_id, h.unit_price, h.currency
                 FROM seat_holds AS h
                 JOIN seats AS s ON s.id = h.seat_id
                 WHERE h.hold_token = :hold_token
                   AND s.event_id = :event_id
                   AND h.user_id = :user_id
-                  AND h.expires_at > clock_timestamp()
+                  AND h.expires_at > :now
             """),
-            parameters,
-        ).scalars().all()
+            {**parameters, "now": now},
+        ).mappings().all()
+
+        active_ids = {
+            hold["seat_id"] for hold in active_holds
+        }
 
         if (
             len(seats) != len(seat_ids)
-            or set(active_holds) != set(seat_ids)
+            or active_ids != set(seat_ids)
         ):
             raise HTTPException(
                 status_code=409,
                 detail="Reservation has expired or changed",
             )
 
-        booked_query = text("""
-            SELECT seat_id
-            FROM booking_seats
-            WHERE seat_id IN :seat_ids
-        """).bindparams(
-            bindparam("seat_ids", expanding=True)
-        )
-
-        already_booked = connection.execute(
-            booked_query,
-            {"seat_ids": seat_ids},
-        ).first()
-
-        if already_booked is not None:
+        if any(
+            hold["unit_price"] is None or not hold["currency"]
+            for hold in active_holds
+        ):
             raise HTTPException(
                 status_code=409,
-                detail="One or more seats are already booked",
+                detail=(
+                    "This reservation has no saved price. "
+                    "Please create a new reservation."
+                ),
             )
 
-        # Simulated payment: no real money is processed.
+        currencies = {
+            hold["currency"] for hold in active_holds
+        }
+
+        if len(currencies) != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Reservation contains inconsistent currencies",
+            )
+
+        total = sum(
+            hold["unit_price"] for hold in active_holds
+        )
+        booking_currency = next(iter(currencies))
+
+        ensure_seats_not_booked(connection, seat_ids)
+
         booking_id = uuid4()
-        total = event["price"] * len(seat_ids)
 
         booking = connection.execute(
             text("""
                 INSERT INTO bookings (
-                    id,
-                    hold_token,
-                    event_id,
-                    total,
-                    currency,
-                    payment_mode,
-                    user_id
+                    id, hold_token, event_id, total,
+                    currency, payment_mode, user_id
                 )
                 VALUES (
-                    :id,
-                    :hold_token,
-                    :event_id,
-                    :total,
-                    :currency,
-                    'simulated',
-                    :user_id
+                    :id, :hold_token, :event_id, :total,
+                    :currency, 'simulated', :user_id
                 )
-                RETURNING
-                    id, event_id, total, currency,
-                    payment_mode, created_at
+                RETURNING id
             """),
             {
                 "id": booking_id,
                 "hold_token": request.hold_token,
                 "event_id": event_id,
                 "total": total,
-                "currency": event["currency"],
+                "currency": booking_currency,
                 "user_id": user["id"],
             },
         ).mappings().one()
 
+        seat_records = [
+            {
+                "booking_id": booking_id,
+                "event_id": event_id,
+                "seat_id": seat_id,
+            }
+            for seat_id in seat_ids
+        ]
+
         connection.execute(
             text("""
                 INSERT INTO booking_seats (
-                    booking_id,
-                    event_id,
-                    seat_id
+                    booking_id, event_id, seat_id
                 )
                 VALUES (
-                    :booking_id,
-                    :event_id,
-                    :seat_id
+                    :booking_id, :event_id, :seat_id
                 )
             """),
-            [
-                {
-                    "booking_id": booking_id,
-                    "event_id": event_id,
-                    "seat_id": seat_id,
-                }
-                for seat_id in seat_ids
-            ],
+            seat_records,
+        )
+
+        connection.execute(
+            text("""
+                INSERT INTO booking_seat_history (
+                    booking_id, event_id, seat_id
+                )
+                VALUES (
+                    :booking_id, :event_id, :seat_id
+                )
+            """),
+            seat_records,
         )
 
         connection.execute(
@@ -593,16 +590,14 @@ def checkout(
     return response
 
 
-# Booking history for the logged-in account
+# Booking history
 
 @app.get("/me/bookings", tags=["My bookings"])
 def my_bookings(user=Depends(get_current_user)):
     with engine.connect() as connection:
         bookings = connection.execute(
             text("""
-                SELECT
-                    id, event_id, total, currency,
-                    payment_mode, created_at
+                SELECT id
                 FROM bookings
                 WHERE user_id = :user_id
                 ORDER BY created_at DESC
@@ -614,6 +609,10 @@ def my_bookings(user=Depends(get_current_user)):
             booking_response(connection, booking)
             for booking in bookings
         ]
+
+
+# Cancellation
+
 @app.post(
     "/bookings/{booking_id}/cancel",
     tags=["My bookings"],
@@ -623,12 +622,9 @@ def cancel_booking(
     user=Depends(get_current_user),
 ):
     with engine.begin() as connection:
-        # Lock the booking so repeated cancellations are serialized.
         booking = connection.execute(
             text("""
-                SELECT
-                    id, event_id, total, currency,
-                    payment_mode, created_at, status
+                SELECT id, event_id, status
                 FROM bookings
                 WHERE id = :booking_id
                   AND user_id = :user_id
@@ -646,7 +642,6 @@ def cancel_booking(
                 detail="Booking not found for this account",
             )
 
-        # Repeating cancellation returns the cancelled booking.
         if booking["status"] == "cancelled":
             return booking_response(connection, booking)
 
@@ -661,14 +656,12 @@ def cancel_booking(
         ).scalars().all()
 
         if seat_ids:
-            # Use the same seat-locking order as reservations.
             lock_event_seats(
                 connection,
                 booking["event_id"],
                 seat_ids,
             )
 
-        # Preserve seat details before releasing active occupancy.
         connection.execute(
             text("""
                 INSERT INTO booking_seat_history (

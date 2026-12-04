@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 import main
 
+
 def reserve(client, headers, seat_ids):
     response = client.post(
         "/events/1/holds",
@@ -29,6 +30,28 @@ def checkout(client, headers, hold):
     return response.json()
 
 
+def expire_hold(hold_token):
+    assert main.engine.url.database == "booksure_test"
+
+    with main.engine.begin() as connection:
+        actual_database = connection.execute(
+            text("SELECT current_database()")
+        ).scalar_one()
+
+        assert actual_database == "booksure_test"
+
+        connection.execute(
+            text("""
+                UPDATE seat_holds
+                SET
+                    created_at = clock_timestamp() - INTERVAL '10 minutes',
+                    expires_at = clock_timestamp() - INTERVAL '1 minute'
+                WHERE hold_token = :hold_token
+            """),
+            {"hold_token": UUID(hold_token)},
+        )
+
+
 def test_reservation_requires_login(client):
     response = client.post(
         "/events/1/holds",
@@ -38,7 +61,11 @@ def test_reservation_requires_login(client):
     assert response.status_code == 401
 
     seats = client.get("/events/1/seats").json()
-    assert all(seat["status"] == "available" for seat in seats)
+
+    assert all(
+        seat["status"] == "available"
+        for seat in seats
+    )
 
 
 def test_repeated_checkout_creates_one_booking(client, account):
@@ -51,6 +78,7 @@ def test_repeated_checkout_creates_one_booking(client, account):
     assert first["booking_id"] == second["booking_id"]
     assert first["created_at"] == second["created_at"]
     assert first["total"] == 998
+    assert first["event_title"] == "Test Comedy Event"
 
     history = client.get(
         "/me/bookings",
@@ -61,7 +89,10 @@ def test_repeated_checkout_creates_one_booking(client, account):
     assert len(history.json()) == 1
 
     seats = client.get("/events/1/seats").json()
-    status = {seat["id"]: seat["status"] for seat in seats}
+    status = {
+        seat["id"]: seat["status"]
+        for seat in seats
+    }
 
     assert status[1] == "booked"
     assert status[2] == "booked"
@@ -114,7 +145,7 @@ def test_failed_multi_seat_hold_rolls_back_earlier_seat(
     owner = account("owner@example.com")
     other = account("other@example.com")
 
-    # Seat 2 is held. Seat 1 is processed first by the backend.
+    # Seat 1 is processed before the conflicting seat 2.
     reserve(client, owner, [2])
 
     rejected = client.post(
@@ -126,12 +157,14 @@ def test_failed_multi_seat_hold_rolls_back_earlier_seat(
     assert rejected.status_code == 409
 
     seats = client.get("/events/1/seats").json()
-    status = {seat["id"]: seat["status"] for seat in seats}
+    status = {
+        seat["id"]: seat["status"]
+        for seat in seats
+    }
 
     assert status[1] == "available"
     assert status[2] == "held"
 
-    # Prove that seat 1 can still be reserved afterward.
     reserve(client, other, [1])
 
 
@@ -164,13 +197,11 @@ def test_cancellation_preserves_history_and_releases_seat(
         == cancelled["cancelled_at"]
     )
 
-    # Another customer can book the released seat.
     new_hold = reserve(client, other, [1])
     new_booking = checkout(client, other, new_hold)
 
     assert new_booking["booking_id"] != booking["booking_id"]
 
-    # Original history still refers to the original cancelled booking.
     history = client.get(
         "/me/bookings",
         headers=owner,
@@ -179,29 +210,6 @@ def test_cancellation_preserves_history_and_releases_seat(
     assert len(history) == 1
     assert history[0]["status"] == "cancelled"
     assert history[0]["seat_labels"] == ["A1"]
-    
-def expire_hold(hold_token):
-    # Modify only the temporary test database.
-    # Updating both timestamps preserves the table's CHECK constraint.
-    assert main.engine.url.database == "booksure_test"
-
-    with main.engine.begin() as connection:
-        actual_database = connection.execute(
-            text("SELECT current_database()")
-        ).scalar_one()
-
-        assert actual_database == "booksure_test"
-
-        connection.execute(
-            text("""
-                UPDATE seat_holds
-                SET
-                    created_at = clock_timestamp() - INTERVAL '10 minutes',
-                    expires_at = clock_timestamp() - INTERVAL '1 minute'
-                WHERE hold_token = :hold_token
-            """),
-            {"hold_token": UUID(hold_token)},
-        )
 
 
 def test_expired_hold_cannot_be_checked_out(client, account):
@@ -227,7 +235,10 @@ def test_expired_hold_cannot_be_checked_out(client, account):
     assert history.json() == []
 
     seats = client.get("/events/1/seats").json()
-    seat = next(item for item in seats if item["id"] == 1)
+    seat = next(
+        item for item in seats
+        if item["id"] == 1
+    )
 
     assert seat["status"] == "available"
 
@@ -244,9 +255,11 @@ def test_expired_seat_can_be_reserved_by_another_account(
 
     new_hold = reserve(client, other, [1])
 
-    assert new_hold["hold_token"] != old_hold["hold_token"]
+    assert (
+        new_hold["hold_token"]
+        != old_hold["hold_token"]
+    )
 
-    # The old token cannot use the replacement reservation.
     rejected = client.post(
         "/events/1/checkout",
         headers=owner,
@@ -271,7 +284,6 @@ def test_competing_requests_only_one_reserves_the_seat(
     start = Barrier(2)
 
     def request_hold(headers):
-        # Each worker gets its own client.
         with TestClient(main.app) as worker_client:
             start.wait(timeout=10)
 
@@ -282,8 +294,14 @@ def test_competing_requests_only_one_reserves_the_seat(
             )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first_future = executor.submit(request_hold, first)
-        second_future = executor.submit(request_hold, second)
+        first_future = executor.submit(
+            request_hold,
+            first,
+        )
+        second_future = executor.submit(
+            request_hold,
+            second,
+        )
 
         responses = [
             first_future.result(timeout=20),
@@ -302,9 +320,9 @@ def test_competing_requests_only_one_reserves_the_seat(
 
     winner_headers = [first, second][winner_index]
     loser_headers = [first, second][1 - winner_index]
+
     winning_hold = responses[winner_index].json()
 
-    # Verify the database contains one hold for the tested seat.
     with main.engine.connect() as connection:
         count = connection.execute(
             text("""
@@ -316,7 +334,6 @@ def test_competing_requests_only_one_reserves_the_seat(
 
     assert count == 1
 
-    # The winner can complete checkout.
     booking = checkout(
         client,
         winner_headers,
@@ -332,3 +349,37 @@ def test_competing_requests_only_one_reserves_the_seat(
 
     assert loser_history.status_code == 200
     assert loser_history.json() == []
+
+
+def test_checkout_uses_reserved_price_after_event_price_changes(
+    client,
+    account,
+):
+    headers = account("price@example.com")
+
+    hold = reserve(client, headers, [1, 2])
+
+    assert hold["total"] == 998
+    assert hold["currency"] == "INR"
+
+    assert main.engine.url.database == "booksure_test"
+
+    with main.engine.begin() as connection:
+        connection.execute(
+            text("""
+                UPDATE events
+                SET price = 799
+                WHERE id = 1
+            """)
+        )
+
+    booking = checkout(client, headers, hold)
+
+    # Original reservation keeps its saved price.
+    assert booking["total"] == 998
+    assert booking["currency"] == "INR"
+
+    # New reservations receive the updated price.
+    new_hold = reserve(client, headers, [3])
+
+    assert new_hold["total"] == 799
