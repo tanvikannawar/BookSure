@@ -13,12 +13,13 @@ The project focuses on booking consistency, account ownership, and automated API
 - Event listings with search by title, city, or category.
 - Interactive seat selection.
 - Five-minute seat reservations.
+- Reservation prices stay fixed until the hold expires.
 - Automatic availability updates through polling.
 - Conflict handling when customers request the same seat.
 - All-or-nothing reservations for multiple seats.
 - Registration and login.
 - Argon2 password hashing and expiring JWT authentication.
-- Account-specific booking history.
+- Account-specific booking history with event names, dates, and venues.
 - Simulated checkout with duplicate-request protection.
 - Booking cancellation that releases seats and preserves history.
 - Automated backend tests and frontend build checks.
@@ -59,6 +60,8 @@ The frontend requests event and seat information from FastAPI. Protected request
 5. View the confirmed booking in My Bookings.
 6. Cancel a confirmed booking to release its seats.
 
+The backend saves the ticket price and currency when creating a reservation. Checkout uses these saved values, so changing an event's price does not affect an existing active reservation. New reservations use the updated price.
+
 Repeating a successful checkout returns the existing booking instead of creating another one. Repeating cancellation returns the existing cancelled booking without changing its cancellation timestamp.
 
 ## Project Structure
@@ -93,12 +96,12 @@ BookSure/
 
 ### Prerequisites
 
-- Python 3.13
-- Node.js 24 for the CI-aligned frontend environment
-- PostgreSQL 18
-- Git
+- Python 3.13.
+- Node.js 24 for the CI-aligned frontend environment.
+- PostgreSQL 18.
+- Git.
 
-### Clone the repository
+### Clone the Repository
 
 ```powershell
 git clone https://github.com/tanvikannawar/BookSure.git
@@ -107,14 +110,16 @@ cd BookSure
 
 The repository currently requires access because it is private.
 
-### Create the databases
+### Create the Databases
 
 Using pgAdmin, create:
 
 - `booksure` — local application database.
 - `booksure_test` — automated test database.
 
-### Set up the backend
+### Set Up the Backend
+
+From the repository root:
 
 ```powershell
 cd backend
@@ -144,21 +149,29 @@ python -c "import secrets; print(secrets.token_hex(32))"
 
 Copy the generated value into `JWT_SECRET`. Do not commit `.env`.
 
-### Initialise the local application schema
+### Initialise an Empty Local Application Database
 
 The project currently has no production migration system. The test schema can initialise an empty local development database.
 
-In pgAdmin, open the Query Tool specifically for the empty `booksure` database and execute:
+In pgAdmin:
 
-```text
-backend/tests/schema.sql
+1. Right-click the empty `booksure` database.
+2. Open Query Tool.
+3. Verify the connection:
+
+```sql
+SELECT current_database();
 ```
+
+The result must be `booksure`.
+
+Open `backend/tests/schema.sql` using the Query Tool's file-opening option, then execute its contents.
 
 This creates the tables and inserts one test event with three seats. Run it only once against an empty database; it is not an upgrade script for an existing installation.
 
 The additional demo events shown during development were inserted separately.
 
-### Run the backend
+### Run the Backend
 
 From the activated `backend` terminal:
 
@@ -169,9 +182,9 @@ python -m uvicorn main:app --reload
 - API: http://127.0.0.1:8000
 - Interactive documentation: http://127.0.0.1:8000/docs
 
-### Run the frontend
+### Run the Frontend
 
-Open a second terminal:
+Open a second terminal from the repository root:
 
 ```powershell
 cd frontend
@@ -199,9 +212,9 @@ PostgreSQL must remain running. pgAdmin does not need to remain open.
 | GET | `/events` | List events | No |
 | GET | `/events/{event_id}` | View an event | No |
 | GET | `/events/{event_id}/seats` | View seat availability | No |
-| POST | `/events/{event_id}/holds` | Temporarily reserve seats | Yes |
+| POST | `/events/{event_id}/holds` | Temporarily reserve seats at a fixed price | Yes |
 | POST | `/events/{event_id}/checkout` | Complete simulated checkout | Yes |
-| GET | `/me/bookings` | View the account's bookings | Yes |
+| GET | `/me/bookings` | View the account's bookings and event details | Yes |
 | POST | `/bookings/{booking_id}/cancel` | Cancel an owned booking | Yes |
 
 ## Automated Tests
@@ -226,14 +239,23 @@ Tests connect to `booksure_test`. Each test creates a temporary schema, seeds it
 | Checkout after expiry | Returns 409 and creates no booking |
 | Reservation after expiry | Another account can reserve the released seat |
 | Competing reservation requests | One request succeeds and the other receives 409 |
+| Event price changes after reservation | Existing reservations keep their original price; new reservations use the updated price |
 
 Latest observed local result:
 
 ```text
-8 passed, 1 warning in 6.30s
+9 passed, 1 warning in 7.95s
 ```
 
-The warning concerns a deprecated HTTPX integration in the test client. These eight checks do not represent complete test coverage.
+The warning concerns a deprecated HTTPX integration in the test client. These nine checks do not represent complete test coverage.
+
+The concurrency test starts two request workers together. Exact request scheduling depends on the operating system; this is not a load test.
+
+The JUnit XML report is generated at:
+
+```text
+backend/reports/booksure-tests.xml
+```
 
 ## Continuous Integration
 
@@ -251,19 +273,18 @@ The workflow:
 4. Uploads the JUnit XML report.
 5. Installs frontend dependencies and builds the frontend.
 
-The initial push-triggered run and a subsequent manual run passed.
+Push-triggered and manually triggered runs have passed. Check the workflow badge or Actions tab for the latest commit's result.
 
 The workflow validates tests and the build. It does not deploy the application.
 
 ## Current Limitations
 
 - Checkout simulates successful payment; there is no payment gateway.
-- Checkout uses the event's current database price rather than a fixed reservation price.
 - Closing or refreshing the seat picker loses its local hold reference.
 - Login tokens are stored in the browser tab's session storage.
 - Logout clears the browser token; server-side token revocation is not implemented.
 - Availability refreshes through polling rather than WebSockets.
-- Booking history currently displays event IDs rather than event titles.
+- Event details in booking history reflect the current event record rather than an immutable snapshot.
 - Database migrations and a dedicated development seed script are pending.
 - Admin event management, email tickets, browser automation, and load testing are pending.
 - The application has not been deployed.
