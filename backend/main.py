@@ -69,19 +69,23 @@ def lock_event_seats(connection, event_id, seat_ids):
         },
     ).mappings().all()
 
-
 def booking_response(connection, booking):
     details = connection.execute(
         text("""
-            SELECT status, cancelled_at
-            FROM bookings
-            WHERE id = :booking_id
+            SELECT
+                b.status,
+                b.cancelled_at,
+                e.title AS event_title,
+                e.date AS event_date,
+                e.venue AS event_venue,
+                e.city AS event_city
+            FROM bookings AS b
+            JOIN events AS e ON e.id = b.event_id
+            WHERE b.id = :booking_id
         """),
         {"booking_id": booking["id"]},
     ).mappings().one()
 
-    # Include historical seats and currently occupied seats.
-    # UNION removes duplicates.
     seats = connection.execute(
         text("""
             SELECT s.id, s.row_label, s.seat_number
@@ -106,6 +110,10 @@ def booking_response(connection, booking):
     return {
         "booking_id": str(booking["id"]),
         "event_id": booking["event_id"],
+        "event_title": details["event_title"],
+        "event_date": details["event_date"],
+        "event_venue": details["event_venue"],
+        "event_city": details["event_city"],
         "status": details["status"],
         "payment_mode": booking["payment_mode"],
         "total": booking["total"],
@@ -118,7 +126,6 @@ def booking_response(connection, booking):
             for seat in seats
         ],
     }
-
 
 # Basic endpoints
 

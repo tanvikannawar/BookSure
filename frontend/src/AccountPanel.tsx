@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-
 import {
   apiFetch,
   AUTH_EVENT,
@@ -17,6 +16,10 @@ type User = {
 type Booking = {
   booking_id: string;
   event_id: number;
+  event_title?: string;
+  event_date?: string;
+  event_venue?: string;
+  event_city?: string;
   status: "confirmed" | "cancelled";
   total: number;
   currency: string;
@@ -62,14 +65,40 @@ function getErrorMessage(data: unknown, fallback: string): string {
   return fallback;
 }
 
+function eventTitle(booking: Booking): string {
+  return booking.event_title?.trim() || "Event details unavailable";
+}
+
+function formatMoney(amount: number, currency: string): string {
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency,
+    maximumFractionDigits: 0,
+  }).format(amount);
+}
+
+function formatEventDate(value?: string): string {
+  if (!value) return "Date unavailable";
+
+  const date = new Date(`${value}T00:00:00`);
+
+  if (Number.isNaN(date.getTime())) {
+    return "Date unavailable";
+  }
+
+  return date.toLocaleDateString("en-IN", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}
+
 export default function AccountPanel() {
   const [mode, setMode] = useState<Mode>("login");
   const [user, setUser] = useState<User | null>(null);
-
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(true);
   const [error, setError] = useState("");
@@ -82,21 +111,15 @@ export default function AccountPanel() {
   const [bookingsError, setBookingsError] = useState("");
   const [bookingsMessage, setBookingsMessage] = useState("");
   const [bookingsVersion, setBookingsVersion] = useState(0);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
 
-  const [cancellingId, setCancellingId] = useState<string | null>(
-    null
-  );
-
-  // Prevent repeated clicks before React updates the button state.
   const cancellationInProgress = useRef(false);
-
-  // Incremented whenever authentication changes.
-  // Old requests must not update a different account's screen.
   const accountGeneration = useRef(0);
 
   useEffect(() => {
     function onAuthChanged() {
       accountGeneration.current += 1;
+      cancellationInProgress.current = false;
 
       setUser(null);
       setBookings([]);
@@ -105,9 +128,6 @@ export default function AccountPanel() {
       setBookingsMessage("");
       setBookingsLoading(false);
       setCancellingId(null);
-
-      cancellationInProgress.current = false;
-
       setPassword("");
       setError("");
       setMessage("");
@@ -124,6 +144,7 @@ export default function AccountPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const generation = accountGeneration.current;
 
     async function loadUser() {
       if (!getToken()) {
@@ -138,6 +159,7 @@ export default function AccountPanel() {
       try {
         const response = await apiFetch("/auth/me", {
           signal: controller.signal,
+          cache: "no-store",
         });
 
         if (!response.ok) {
@@ -146,21 +168,31 @@ export default function AccountPanel() {
 
         const data: User = await response.json();
 
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          generation === accountGeneration.current
+        ) {
           setUser(data);
         }
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          generation !== accountGeneration.current
+        ) {
+          return;
+        }
 
         setUser(null);
-
         setError(
           error instanceof Error
             ? error.message
             : "Unable to verify your login."
         );
       } finally {
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          generation === accountGeneration.current
+        ) {
           setChecking(false);
         }
       }
@@ -185,17 +217,19 @@ export default function AccountPanel() {
       try {
         const response = await apiFetch("/me/bookings", {
           signal: controller.signal,
+          cache: "no-store",
         });
 
         const data = await response.json();
 
         if (!response.ok) {
           throw new Error(
-            getErrorMessage(
-              data,
-              "Unable to load your bookings."
-            )
+            getErrorMessage(data, "Unable to load your bookings.")
           );
+        }
+
+        if (!Array.isArray(data)) {
+          throw new Error("The server returned an unexpected booking response.");
         }
 
         if (
@@ -243,9 +277,7 @@ export default function AccountPanel() {
 
     try {
       const path =
-        mode === "register"
-          ? "/auth/register"
-          : "/auth/login";
+        mode === "register" ? "/auth/register" : "/auth/login";
 
       const body =
         mode === "register"
@@ -261,9 +293,7 @@ export default function AccountPanel() {
 
       const response = await apiFetch(path, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
 
@@ -271,10 +301,7 @@ export default function AccountPanel() {
 
       if (!response.ok) {
         throw new Error(
-          getErrorMessage(
-            data,
-            "Unable to complete your request."
-          )
+          getErrorMessage(data, "Unable to complete your request.")
         );
       }
 
@@ -282,9 +309,7 @@ export default function AccountPanel() {
 
       if (mode === "register") {
         setMode("login");
-        setMessage(
-          "Account created. Log in to start booking."
-        );
+        setMessage("Account created. Log in to start booking.");
       } else {
         setToken(data.access_token);
       }
@@ -301,9 +326,9 @@ export default function AccountPanel() {
 
   function switchMode(nextMode: Mode) {
     setMode(nextMode);
+    setPassword("");
     setError("");
     setMessage("");
-    setPassword("");
   }
 
   async function cancelBooking(booking: Booking) {
@@ -316,7 +341,8 @@ export default function AccountPanel() {
     }
 
     const confirmed = window.confirm(
-      `Cancel booking for seats ${booking.seat_labels.join(", ")}?`
+      `Cancel ${eventTitle(booking)} booking for seats ` +
+        `${booking.seat_labels.join(", ")}?`
     );
 
     if (!confirmed) return;
@@ -331,25 +357,18 @@ export default function AccountPanel() {
     try {
       const response = await apiFetch(
         `/bookings/${booking.booking_id}/cancel`,
-        {
-          method: "POST",
-        }
+        { method: "POST" }
       );
 
       const data = await response.json();
 
       if (!response.ok) {
         throw new Error(
-          getErrorMessage(
-            data,
-            "Unable to cancel this booking."
-          )
+          getErrorMessage(data, "Unable to cancel this booking.")
         );
       }
 
-      if (generation !== accountGeneration.current) {
-        return;
-      }
+      if (generation !== accountGeneration.current) return;
 
       const updatedBooking: Booking = data;
 
@@ -362,20 +381,16 @@ export default function AccountPanel() {
       );
 
       setBookingsMessage(
-        `Booking cancelled for seats ${
-          updatedBooking.seat_labels.join(", ")
-        }.`
+        `Booking cancelled for ${eventTitle(updatedBooking)}, ` +
+          `seats ${updatedBooking.seat_labels.join(", ")}.`
       );
     } catch (error) {
-      if (generation !== accountGeneration.current) {
-        return;
-      }
+      if (generation !== accountGeneration.current) return;
 
       setBookingsError(
-        error instanceof TypeError ||
-        error instanceof SyntaxError
+        error instanceof TypeError || error instanceof SyntaxError
           ? "The cancellation result could not be confirmed. " +
-            "Refresh bookings to check its status before trying again."
+            "Refresh bookings before trying again."
           : error instanceof Error
             ? error.message
             : "Unable to confirm cancellation. Refresh bookings."
@@ -388,14 +403,6 @@ export default function AccountPanel() {
     }
   }
 
-  function formatMoney(amount: number, currency: string) {
-    return new Intl.NumberFormat("en-IN", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 0,
-    }).format(amount);
-  }
-
   if (checking) {
     return (
       <section className="account-panel">
@@ -405,20 +412,13 @@ export default function AccountPanel() {
   }
 
   return (
-    <section
-      className="account-panel"
-      aria-labelledby="account-heading"
-    >
+    <section className="account-panel" aria-labelledby="account-heading">
       {user ? (
         <>
           <div className="section-heading">
             <div>
               <p className="eyebrow">YOUR ACCOUNT</p>
-
-              <h2 id="account-heading">
-                Hello, {user.full_name}
-              </h2>
-
+              <h2 id="account-heading">Hello, {user.full_name}</h2>
               <p>{user.email}</p>
             </div>
 
@@ -432,9 +432,7 @@ export default function AccountPanel() {
                   setShowBookings((current) => !current);
                 }}
               >
-                {showBookings
-                  ? "Hide bookings"
-                  : "My bookings"}
+                {showBookings ? "Hide bookings" : "My bookings"}
               </button>
 
               <button
@@ -452,19 +450,13 @@ export default function AccountPanel() {
             <div>
               <div className="section-heading">
                 <h3>Your bookings</h3>
-
                 <button
                   type="button"
                   className="secondary-button"
-                  disabled={
-                    bookingsLoading ||
-                    cancellingId !== null
-                  }
+                  disabled={bookingsLoading || cancellingId !== null}
                   onClick={() => {
                     setBookingsMessage("");
-                    setBookingsVersion(
-                      (current) => current + 1
-                    );
+                    setBookingsVersion((current) => current + 1);
                   }}
                 >
                   Refresh bookings
@@ -472,22 +464,15 @@ export default function AccountPanel() {
               </div>
 
               {bookingsLoading && (
-                <p role="status">
-                  Loading your bookings…
-                </p>
+                <p role="status">Loading your bookings…</p>
               )}
 
               {bookingsError && (
-                <p className="error" role="alert">
-                  {bookingsError}
-                </p>
+                <p className="error" role="alert">{bookingsError}</p>
               )}
 
               {bookingsMessage && (
-                <p
-                  className="account-success"
-                  role="status"
-                >
+                <p className="account-success" role="status">
                   {bookingsMessage}
                 </p>
               )}
@@ -495,93 +480,88 @@ export default function AccountPanel() {
               {!bookingsLoading &&
                 !bookingsError &&
                 bookings.length === 0 && (
-                  <p>
-                    No bookings yet. Explore an event
-                    to get started.
-                  </p>
+                  <p>No bookings yet. Explore an event to get started.</p>
                 )}
 
               <div className="booking-list">
-                {bookings.map((booking) => (
-                  <article
-                    className="booking-item"
-                    key={booking.booking_id}
-                  >
-                    <div className="booking-card-heading">
-                      <h3>
-                        Event #{booking.event_id}
-                      </h3>
+                {bookings.map((booking) => {
+                  const venue = [
+                    booking.event_venue,
+                    booking.event_city,
+                  ]
+                    .filter(Boolean)
+                    .join(", ");
 
-                      <span
-                        className={
-                          `booking-status ${booking.status}`
-                        }
-                      >
-                        {booking.status}
-                      </span>
-                    </div>
+                  return (
+                    <article
+                      className="booking-item"
+                      key={booking.booking_id}
+                    >
+                      <div className="booking-card-heading">
+                        <h3>{eventTitle(booking)}</h3>
+                        <span className={`booking-status ${booking.status}`}>
+                          {booking.status}
+                        </span>
+                      </div>
 
-                    <p>
-                      Seats:{" "}
-                      <strong>
+                      <p>
+                        <strong>Event date: </strong>
+                        {formatEventDate(booking.event_date)}
+                      </p>
+
+                      <p>
+                        <strong>Venue: </strong>
+                        {venue || "Venue unavailable"}
+                      </p>
+
+                      <p>
+                        <strong>Seats: </strong>
                         {booking.seat_labels.join(", ")}
-                      </strong>
-                    </p>
+                      </p>
 
-                    <p>
-                      Booking total:{" "}
-                      {formatMoney(
-                        booking.total,
-                        booking.currency
+                      <p>
+                        <strong>Booking total: </strong>
+                        {formatMoney(booking.total, booking.currency)}
+                      </p>
+
+                      <p>
+                        Booked on:{" "}
+                        {new Date(booking.created_at).toLocaleString("en-IN")}
+                      </p>
+
+                      <p className="booking-reference">
+                        Booking ID: {booking.booking_id}
+                      </p>
+
+                      <p>Simulated payment — no real money was charged.</p>
+
+                      {booking.status === "cancelled" &&
+                        booking.cancelled_at && (
+                          <p>
+                            Cancelled on:{" "}
+                            {new Date(
+                              booking.cancelled_at
+                            ).toLocaleString("en-IN")}
+                          </p>
+                        )}
+
+                      {booking.status === "confirmed" && (
+                        <button
+                          type="button"
+                          className="cancel-booking-button"
+                          disabled={
+                            cancellingId !== null || bookingsLoading
+                          }
+                          onClick={() => cancelBooking(booking)}
+                        >
+                          {cancellingId === booking.booking_id
+                            ? "Cancelling…"
+                            : "Cancel booking"}
+                        </button>
                       )}
-                    </p>
-
-                    <p>
-                      Booked on:{" "}
-                      {new Date(
-                        booking.created_at
-                      ).toLocaleString("en-IN")}
-                    </p>
-
-                    <p className="booking-reference">
-                      Booking ID: {booking.booking_id}
-                    </p>
-
-                    <p>
-                      Simulated payment — no real
-                      money was charged.
-                    </p>
-
-                    {booking.status === "cancelled" &&
-                      booking.cancelled_at && (
-                        <p>
-                          Cancelled on:{" "}
-                          {new Date(
-                            booking.cancelled_at
-                          ).toLocaleString("en-IN")}
-                        </p>
-                      )}
-
-                    {booking.status === "confirmed" && (
-                      <button
-                        type="button"
-                        className="cancel-booking-button"
-                        disabled={
-                          cancellingId !== null ||
-                          bookingsLoading
-                        }
-                        onClick={() =>
-                          cancelBooking(booking)
-                        }
-                      >
-                        {cancellingId ===
-                        booking.booking_id
-                          ? "Cancelling…"
-                          : "Cancel booking"}
-                      </button>
-                    )}
-                  </article>
-                ))}
+                    </article>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -589,17 +569,11 @@ export default function AccountPanel() {
       ) : (
         <>
           <p className="eyebrow">YOUR ACCOUNT</p>
-
           <h2 id="account-heading">
-            {mode === "login"
-              ? "Welcome back"
-              : "Create your account"}
+            {mode === "login" ? "Welcome back" : "Create your account"}
           </h2>
 
-          <p>
-            Browse freely. Log in to reserve seats
-            and book tickets.
-          </p>
+          <p>Browse freely. Log in to reserve seats and book tickets.</p>
 
           <div className="account-actions">
             <button
@@ -623,18 +597,13 @@ export default function AccountPanel() {
             </button>
           </div>
 
-          <form
-            className="account-form"
-            onSubmit={submit}
-          >
+          <form className="account-form" onSubmit={submit}>
             {mode === "register" && (
               <label>
                 Full name
                 <input
                   value={fullName}
-                  onChange={(event) =>
-                    setFullName(event.target.value)
-                  }
+                  onChange={(event) => setFullName(event.target.value)}
                   autoComplete="name"
                   maxLength={100}
                   disabled={busy}
@@ -648,9 +617,7 @@ export default function AccountPanel() {
               <input
                 type="email"
                 value={email}
-                onChange={(event) =>
-                  setEmail(event.target.value)
-                }
+                onChange={(event) => setEmail(event.target.value)}
                 autoComplete="username"
                 maxLength={254}
                 disabled={busy}
@@ -663,17 +630,11 @@ export default function AccountPanel() {
               <input
                 type="password"
                 value={password}
-                onChange={(event) =>
-                  setPassword(event.target.value)
-                }
+                onChange={(event) => setPassword(event.target.value)}
                 autoComplete={
-                  mode === "register"
-                    ? "new-password"
-                    : "current-password"
+                  mode === "register" ? "new-password" : "current-password"
                 }
-                minLength={
-                  mode === "register" ? 12 : 1
-                }
+                minLength={mode === "register" ? 12 : 1}
                 maxLength={128}
                 disabled={busy}
                 required
@@ -681,10 +642,7 @@ export default function AccountPanel() {
             </label>
 
             {mode === "register" && (
-              <p>
-                Use a password between 12 and
-                128 characters.
-              </p>
+              <p>Use a password between 12 and 128 characters.</p>
             )}
 
             <button
@@ -700,19 +658,10 @@ export default function AccountPanel() {
             </button>
           </form>
 
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
+          {error && <p className="error" role="alert">{error}</p>}
 
           {message && (
-            <p
-              className="account-success"
-              role="status"
-            >
-              {message}
-            </p>
+            <p className="account-success" role="status">{message}</p>
           )}
         </>
       )}
