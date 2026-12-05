@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, text
 import auth
 import database
 import main
-
+import organiser
 
 @pytest.fixture
 def client(monkeypatch):
@@ -64,6 +64,8 @@ def client(monkeypatch):
         monkeypatch.setattr(database, "engine", test_engine)
         monkeypatch.setattr(auth, "engine", test_engine)
         monkeypatch.setattr(main, "engine", test_engine)
+        monkeypatch.setattr(organiser, "engine", test_engine)
+
 
         with TestClient(main.app) as test_client:
             yield test_client

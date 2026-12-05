@@ -16,7 +16,8 @@ CREATE TABLE events (
     venue VARCHAR(200) NOT NULL,
     date DATE NOT NULL,
     price INTEGER NOT NULL CHECK (price >= 0),
-    currency VARCHAR(3) NOT NULL DEFAULT 'INR'
+    currency VARCHAR(3) NOT NULL DEFAULT 'INR',
+    organiser_id UUID REFERENCES users(id)
 );
 
 CREATE TABLE seats (

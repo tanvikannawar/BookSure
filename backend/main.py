@@ -9,6 +9,7 @@ from sqlalchemy import bindparam, text
 
 from auth import get_current_user, router as auth_router
 from database import engine
+from organiser import router as organiser_router
 
 
 app = FastAPI(
@@ -29,7 +30,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
-
+app.include_router(organiser_router)
 
 PositiveSeatId = Annotated[int, Field(strict=True, gt=0)]
 

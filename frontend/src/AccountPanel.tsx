@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import OrganiserPanel from "./OrganiserPanel";
 import {
   apiFetch,
   AUTH_EVENT,
@@ -11,6 +12,7 @@ type User = {
   id: string;
   full_name: string;
   email: string;
+  role: "customer" | "organiser";
 };
 
 type Booking = {
@@ -445,7 +447,9 @@ export default function AccountPanel() {
               </button>
             </div>
           </div>
-
+        {user.role === "organiser" && (
+  <OrganiserPanel key={user.id} />
+)}
           {showBookings && (
             <div>
               <div className="section-heading">
