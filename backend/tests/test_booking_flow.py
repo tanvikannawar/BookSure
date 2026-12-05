@@ -8,6 +8,8 @@ from sqlalchemy import text
 import main
 
 
+# Helpers
+
 def reserve(client, headers, seat_ids):
     response = client.post(
         "/events/1/holds",
@@ -52,6 +54,8 @@ def expire_hold(hold_token):
         )
 
 
+# 1. Authentication required
+
 def test_reservation_requires_login(client):
     response = client.post(
         "/events/1/holds",
@@ -67,6 +71,8 @@ def test_reservation_requires_login(client):
         for seat in seats
     )
 
+
+# 2. Repeated checkout creates one booking
 
 def test_repeated_checkout_creates_one_booking(client, account):
     headers = account("customer@example.com")
@@ -89,6 +95,7 @@ def test_repeated_checkout_creates_one_booking(client, account):
     assert len(history.json()) == 1
 
     seats = client.get("/events/1/seats").json()
+
     status = {
         seat["id"]: seat["status"]
         for seat in seats
@@ -98,6 +105,8 @@ def test_repeated_checkout_creates_one_booking(client, account):
     assert status[2] == "booked"
     assert status[3] == "available"
 
+
+# 3. Account ownership is enforced
 
 def test_other_account_cannot_checkout_or_cancel(client, account):
     owner = account("owner@example.com")
@@ -133,10 +142,13 @@ def test_other_account_cannot_checkout_or_cancel(client, account):
     owner_history = client.get(
         "/me/bookings",
         headers=owner,
-    ).json()
+    )
 
-    assert owner_history[0]["status"] == "confirmed"
+    assert owner_history.status_code == 200
+    assert owner_history.json()[0]["status"] == "confirmed"
 
+
+# 4. Failed multi-seat reservations roll back
 
 def test_failed_multi_seat_hold_rolls_back_earlier_seat(
     client,
@@ -157,6 +169,7 @@ def test_failed_multi_seat_hold_rolls_back_earlier_seat(
     assert rejected.status_code == 409
 
     seats = client.get("/events/1/seats").json()
+
     status = {
         seat["id"]: seat["status"]
         for seat in seats
@@ -165,8 +178,11 @@ def test_failed_multi_seat_hold_rolls_back_earlier_seat(
     assert status[1] == "available"
     assert status[2] == "held"
 
+    # Seat 1 remains reservable after the failed request.
     reserve(client, other, [1])
 
+
+# 5. Cancellation preserves history and releases seats
 
 def test_cancellation_preserves_history_and_releases_seat(
     client,
@@ -202,15 +218,21 @@ def test_cancellation_preserves_history_and_releases_seat(
 
     assert new_booking["booking_id"] != booking["booking_id"]
 
-    history = client.get(
+    history_response = client.get(
         "/me/bookings",
         headers=owner,
-    ).json()
+    )
+
+    assert history_response.status_code == 200
+
+    history = history_response.json()
 
     assert len(history) == 1
     assert history[0]["status"] == "cancelled"
     assert history[0]["seat_labels"] == ["A1"]
 
+
+# 6. Expired holds cannot complete checkout
 
 def test_expired_hold_cannot_be_checked_out(client, account):
     headers = account("expiry@example.com")
@@ -235,6 +257,7 @@ def test_expired_hold_cannot_be_checked_out(client, account):
     assert history.json() == []
 
     seats = client.get("/events/1/seats").json()
+
     seat = next(
         item for item in seats
         if item["id"] == 1
@@ -242,6 +265,8 @@ def test_expired_hold_cannot_be_checked_out(client, account):
 
     assert seat["status"] == "available"
 
+
+# 7. Expired seats can be reserved by another account
 
 def test_expired_seat_can_be_reserved_by_another_account(
     client,
@@ -251,6 +276,7 @@ def test_expired_seat_can_be_reserved_by_another_account(
     other = account("second@example.com")
 
     old_hold = reserve(client, owner, [1])
+
     expire_hold(old_hold["hold_token"])
 
     new_hold = reserve(client, other, [1])
@@ -273,6 +299,8 @@ def test_expired_seat_can_be_reserved_by_another_account(
     assert booking["status"] == "confirmed"
     assert booking["seat_labels"] == ["A1"]
 
+
+# 8. Competing requests produce one successful reservation
 
 def test_competing_requests_only_one_reserves_the_seat(
     client,
@@ -298,6 +326,7 @@ def test_competing_requests_only_one_reserves_the_seat(
             request_hold,
             first,
         )
+
         second_future = executor.submit(
             request_hold,
             second,
@@ -309,7 +338,8 @@ def test_competing_requests_only_one_reserves_the_seat(
         ]
 
     assert sorted(
-        response.status_code for response in responses
+        response.status_code
+        for response in responses
     ) == [201, 409]
 
     winner_index = next(
@@ -351,6 +381,8 @@ def test_competing_requests_only_one_reserves_the_seat(
     assert loser_history.json() == []
 
 
+# 9. Checkout keeps the original reservation price
+
 def test_checkout_uses_reserved_price_after_event_price_changes(
     client,
     account,
@@ -375,7 +407,6 @@ def test_checkout_uses_reserved_price_after_event_price_changes(
 
     booking = checkout(client, headers, hold)
 
-    # Original reservation keeps its saved price.
     assert booking["total"] == 998
     assert booking["currency"] == "INR"
 
@@ -383,3 +414,45 @@ def test_checkout_uses_reserved_price_after_event_price_changes(
     new_hold = reserve(client, headers, [3])
 
     assert new_hold["total"] == 799
+
+
+# 10. New accounts start as customers
+
+def test_new_account_has_customer_role(client, account):
+    headers = account("rolecheck@example.com")
+
+    response = client.get(
+        "/auth/me",
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "customer"
+
+
+# 11. Registration cannot grant organiser access
+
+def test_registration_cannot_assign_organiser_role(client):
+    response = client.post(
+        "/auth/register",
+        json={
+            "full_name": "Role Test",
+            "email": "roleattempt@example.com",
+            "password": "BookSure-test-password!",
+            "role": "organiser",
+        },
+    )
+
+    assert response.status_code == 422
+
+    with main.engine.connect() as connection:
+        count = connection.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM users
+                WHERE email = :email
+            """),
+            {"email": "roleattempt@example.com"},
+        ).scalar_one()
+
+    assert count == 0

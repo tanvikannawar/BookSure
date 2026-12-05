@@ -6,9 +6,18 @@ from uuid import UUID, uuid4
 import jwt
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import (
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
 from jwt.exceptions import InvalidTokenError
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+)
 from pwdlib import PasswordHash
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -31,17 +40,22 @@ TOKEN_MINUTES = 30
 
 password_hasher = PasswordHash.recommended()
 
-# Used to perform password verification even for an unknown email.
 DUMMY_PASSWORD_HASH = password_hasher.hash(
     "dummy-password-for-timing-comparison"
 )
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+router = APIRouter(
+    prefix="/auth",
+    tags=["Authentication"],
+)
 
 
 class RegisterRequest(BaseModel):
+    # Reject unexpected fields, including a client-supplied role.
+    model_config = ConfigDict(extra="forbid")
+
     full_name: str = Field(min_length=1, max_length=100)
     email: EmailStr = Field(max_length=254)
     password: str = Field(min_length=12, max_length=128)
@@ -58,6 +72,8 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     email: EmailStr = Field(max_length=254)
     password: str = Field(min_length=1, max_length=128)
 
@@ -75,6 +91,7 @@ def public_user(user):
         "id": str(user["id"]),
         "full_name": user["full_name"],
         "email": user["email"],
+        "role": user["role"],
         "created_at": user["created_at"],
     }
 
@@ -106,10 +123,13 @@ def get_current_user(
     except (InvalidTokenError, ValueError, TypeError, KeyError):
         raise authentication_error()
 
+    # Read the current role from the database on every request.
+    # A role change therefore applies without issuing a new token.
     with engine.connect() as connection:
         user = connection.execute(
             text("""
-                SELECT id, full_name, email, created_at
+                SELECT
+                    id, full_name, email, role, created_at
                 FROM users
                 WHERE id = :user_id
             """),
@@ -122,24 +142,40 @@ def get_current_user(
     return dict(user)
 
 
+def require_organiser(user=Depends(get_current_user)):
+    if user["role"] != "organiser":
+        raise HTTPException(
+            status_code=403,
+            detail="Organiser access required",
+        )
+
+    return user
+
+
 @router.post("/register", status_code=201)
 def register(request: RegisterRequest):
     user_id = uuid4()
     email = str(request.email).lower()
 
-    hashed_password = password_hasher.hash(request.password)
+    hashed_password = password_hasher.hash(
+        request.password
+    )
 
     try:
         with engine.begin() as connection:
             user = connection.execute(
                 text("""
                     INSERT INTO users (
-                        id, full_name, email, password_hash
+                        id, full_name, email,
+                        password_hash, role
                     )
                     VALUES (
-                        :id, :full_name, :email, :password_hash
+                        :id, :full_name, :email,
+                        :password_hash, 'customer'
                     )
-                    RETURNING id, full_name, email, created_at
+                    RETURNING
+                        id, full_name, email,
+                        role, created_at
                 """),
                 {
                     "id": user_id,
@@ -171,7 +207,7 @@ def login(request: LoginRequest):
         user = connection.execute(
             text("""
                 SELECT
-                    id, full_name, email,
+                    id, full_name, email, role,
                     password_hash, created_at
                 FROM users
                 WHERE LOWER(email) = :email
