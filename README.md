@@ -6,25 +6,49 @@ BookSure is a full-stack event ticket booking project built with React, TypeScri
 
 Customers can browse events, select seats, reserve them temporarily, complete simulated checkout, view their booking history, and cancel bookings.
 
-The project focuses on booking consistency, account ownership, and automated API testing.
+Organisers can create events, configure seats, edit event details, and view booking statistics for their own events.
+
+The project focuses on booking consistency, account ownership, role-based access, and automated API testing.
+
+No real payments are processed.
 
 ## Features
 
+### Customer Features
+
 - Event listings with search by title, city, or category.
 - Interactive seat selection.
-- Five-minute seat reservations.
+- Five-minute reservations for up to eight seats.
 - Reservation prices stay fixed until the hold expires.
-- Automatic availability updates through polling.
+- Automatic seat-availability updates through polling.
 - Conflict handling when customers request the same seat.
 - All-or-nothing reservations for multiple seats.
 - Registration and login.
-- Argon2 password hashing and expiring JWT authentication.
 - Account-specific booking history with event names, dates, and venues.
 - Simulated checkout with duplicate-request protection.
 - Booking cancellation that releases seats and preserves history.
-- Automated backend tests and frontend build checks.
 
-No real payments are processed.
+### Organiser Features
+
+- Separate customer and organiser roles.
+- Organiser dashboard for managing owned events.
+- Event creation with title, category, city, venue, date, and ticket price.
+- Configurable layouts with 1–26 rows and 1–8 seats per row.
+- Free events using a ticket price of zero.
+- Event editing without changing existing seat layouts.
+- Overview of total, available, held, and booked seats.
+- Confirmed and cancelled booking counts.
+- Simulated booking totals for confirmed bookings.
+- Backend ownership checks that prevent organisers from managing another organiser's events.
+
+### Engineering Features
+
+- Argon2 password hashing.
+- Expiring JWT authentication.
+- Database transactions and ordered seat locking.
+- Saved reservation prices and currencies.
+- Automated API tests using an isolated PostgreSQL test database.
+- GitHub Actions for backend tests and frontend production builds.
 
 ## Technology Stack
 
@@ -43,15 +67,17 @@ No real payments are processed.
 ```mermaid
 flowchart TD
     A["React frontend"] --> B["FastAPI application"]
-    B --> C["Authentication and ownership checks"]
-    B --> D["Reservation and booking transactions"]
+    B --> C["Authentication and role checks"]
+    B --> D["Booking and organiser operations"]
     C --> E["PostgreSQL"]
     D --> E
 ```
 
-The frontend requests event and seat information from FastAPI. Protected requests include a bearer token. The backend checks the account and processes reservations, checkout, and cancellation using database transactions.
+The frontend requests event and seat information from FastAPI. Protected requests include a bearer token.
 
-## Booking Workflow
+The backend reads the account's current role from PostgreSQL and checks ownership before allowing protected operations. Reservations, checkout, event creation, and cancellation use database transactions.
+
+## Customer Booking Workflow
 
 1. Register an account and log in.
 2. Browse events and choose available seats.
@@ -60,9 +86,25 @@ The frontend requests event and seat information from FastAPI. Protected request
 5. View the confirmed booking in My Bookings.
 6. Cancel a confirmed booking to release its seats.
 
-The backend saves the ticket price and currency when creating a reservation. Checkout uses these saved values, so changing an event's price does not affect an existing active reservation. New reservations use the updated price.
+The backend saves each reserved seat's price and currency. Checkout uses these saved values, so changing an event's price does not affect an existing active reservation. New reservations use the updated price.
 
 Repeating a successful checkout returns the existing booking instead of creating another one. Repeating cancellation returns the existing cancelled booking without changing its cancellation timestamp.
+
+## Organiser Workflow
+
+1. Log in with an organiser account.
+2. Open the Organiser Workspace.
+3. Create an event and configure its seat layout.
+4. View the event under My Events.
+5. Edit the title, category, city, venue, date, or ticket price.
+6. Open View Overview to inspect booking and seat statistics.
+7. Click Refresh Overview after reservations, bookings, cancellations, or hold expiry.
+
+Event creation inserts the event and its seats in one transaction.
+
+Organisers can manage only events they own. The backend enforces these restrictions independently of the interface.
+
+The simulated booking total includes confirmed bookings only. It is not a record of real money received.
 
 ## Project Structure
 
@@ -75,14 +117,17 @@ BookSure/
 │   ├── auth.py
 │   ├── database.py
 │   ├── main.py
+│   ├── organiser.py
 │   ├── requirements.txt
 │   └── tests/
 │       ├── conftest.py
 │       ├── schema.sql
-│       └── test_booking_flow.py
+│       ├── test_booking_flow.py
+│       └── test_organiser.py
 ├── frontend/
 │   ├── src/
 │   │   ├── AccountPanel.tsx
+│   │   ├── OrganiserPanel.tsx
 │   │   ├── App.tsx
 │   │   ├── SeatPicker.tsx
 │   │   ├── api.ts
@@ -108,7 +153,7 @@ git clone https://github.com/tanvikannawar/BookSure.git
 cd BookSure
 ```
 
-The repository currently requires access because it is private.
+If the repository is private, GitHub access is required.
 
 ### Create the Databases
 
@@ -167,9 +212,11 @@ The result must be `booksure`.
 
 Open `backend/tests/schema.sql` using the Query Tool's file-opening option, then execute its contents.
 
-This creates the tables and inserts one test event with three seats. Run it only once against an empty database; it is not an upgrade script for an existing installation.
+This creates the current tables and inserts one test event with three seats.
 
-The additional demo events shown during development were inserted separately.
+Run this script only once against an empty database. It is not an upgrade script for an existing installation.
+
+The additional demo events shown during development were inserted separately. The seeded test event has no assigned organiser and therefore does not appear in an organiser's My Events list.
 
 ### Run the Backend
 
@@ -202,20 +249,78 @@ The backend currently allows frontend origins on port 5173. If Vite starts on an
 
 PostgreSQL must remain running. pgAdmin does not need to remain open.
 
+### Register a Customer Account
+
+Open BookSure and choose Register.
+
+Enter a name, email address, and a password between 12 and 128 characters. After registration, log in using those credentials.
+
+All new accounts receive the `customer` role. Registration rejects a client-supplied role.
+
+### Enable a Local Organiser Account
+
+To try the organiser dashboard locally:
+
+1. Register an account through BookSure.
+2. Open pgAdmin's Query Tool connected to `booksure`.
+3. Replace the example email below with the account you registered.
+4. Execute:
+
+```sql
+UPDATE users
+SET role = 'organiser'
+WHERE LOWER(email) = LOWER('your-email@example.com');
+
+SELECT full_name, email, role
+FROM users
+WHERE LOWER(email) = LOWER('your-email@example.com');
+```
+
+The result should show the account's role as `organiser`.
+
+Log out and log in again to refresh the interface. The Organiser Workspace should appear.
+
+Use this manual promotion for local setup. There is no public self-service organiser promotion endpoint.
+
+New events automatically belong to the logged-in organiser. Existing demo events with no assigned organiser remain outside My Events.
+
+### Create a Demo Event
+
+In the Organiser Workspace, enter:
+
+| Field | Example |
+|---|---|
+| Title | College Cultural Evening |
+| Category | Cultural |
+| City | Pune |
+| Venue | College Auditorium |
+| Date | A future date |
+| Price | 0 |
+| Seat rows | 4 |
+| Seats per row | 8 |
+
+Click Create Event once.
+
+The event should appear under My Events with 32 seats. Refresh the main page to see it under Discover Events.
+
 ## Main API Endpoints
 
-| Method | Endpoint | Purpose | Login required |
+| Method | Endpoint | Purpose | Access |
 |---|---|---|---|
-| POST | `/auth/register` | Create an account | No |
-| POST | `/auth/login` | Obtain an access token | No |
-| GET | `/auth/me` | View the current account | Yes |
-| GET | `/events` | List events | No |
-| GET | `/events/{event_id}` | View an event | No |
-| GET | `/events/{event_id}/seats` | View seat availability | No |
-| POST | `/events/{event_id}/holds` | Temporarily reserve seats at a fixed price | Yes |
-| POST | `/events/{event_id}/checkout` | Complete simulated checkout | Yes |
-| GET | `/me/bookings` | View the account's bookings and event details | Yes |
-| POST | `/bookings/{booking_id}/cancel` | Cancel an owned booking | Yes |
+| POST | `/auth/register` | Create a customer account | Public |
+| POST | `/auth/login` | Obtain an access token | Public |
+| GET | `/auth/me` | View the current account and role | Logged-in account |
+| GET | `/events` | List events | Public |
+| GET | `/events/{event_id}` | View an event | Public |
+| GET | `/events/{event_id}/seats` | View seat availability | Public |
+| POST | `/events/{event_id}/holds` | Temporarily reserve seats at a fixed price | Logged-in account |
+| POST | `/events/{event_id}/checkout` | Complete simulated checkout for an owned hold | Logged-in account |
+| GET | `/me/bookings` | View the account's bookings and event details | Logged-in account |
+| POST | `/bookings/{booking_id}/cancel` | Cancel an owned booking | Logged-in account |
+| POST | `/organiser/events` | Create an event and its seats | Organiser |
+| GET | `/organiser/events` | List owned events | Organiser |
+| POST | `/organiser/events/{event_id}/update` | Edit an owned event | Owning organiser |
+| GET | `/organiser/events/{event_id}/overview` | View an owned event's booking statistics | Owning organiser |
 
 ## Automated Tests
 
@@ -229,6 +334,10 @@ The PostgreSQL service must be running. Starting Uvicorn is not required because
 
 Tests connect to `booksure_test`. Each test creates a temporary schema, seeds its own data, and removes that schema afterward.
 
+The test fixture replaces the database engines used by the application, authentication, and organiser modules with the isolated test engine.
+
+### Booking and Authentication Tests
+
 | Test scenario | Expected behaviour |
 |---|---|
 | Reservation without login | Returns 401 and creates no hold |
@@ -240,14 +349,29 @@ Tests connect to `booksure_test`. Each test creates a temporary schema, seeds it
 | Reservation after expiry | Another account can reserve the released seat |
 | Competing reservation requests | One request succeeds and the other receives 409 |
 | Event price changes after reservation | Existing reservations keep their original price; new reservations use the updated price |
+| New account role | Registered accounts receive the customer role |
+| Organiser role in registration | Request is rejected and no account is created |
+
+### Organiser Tests
+
+| Test scenario | Expected behaviour |
+|---|---|
+| Event creation without login | Returns 401 |
+| Customer creates an event | Returns 403 |
+| Organiser creates an event | Creates the event and configured seats |
+| Organiser event listing | Only the organiser's own events appear |
+| Owner edits an event | Details update while the seat layout stays unchanged |
+| Another organiser edits or views statistics | Both requests return 404 |
+| Customer edits or views organiser statistics | Both requests return 403 |
+| Booking overview lifecycle | Counts and simulated totals reflect holds, bookings, and cancellation |
 
 Latest observed local result:
 
 ```text
-9 passed, 1 warning in 7.95s
+19 passed, 1 warning in 12.33s
 ```
 
-The warning concerns a deprecated HTTPX integration in the test client. These nine checks do not represent complete test coverage.
+The warning concerns a deprecated HTTPX integration in the test client. These nineteen checks do not represent complete test coverage.
 
 The concurrency test starts two request workers together. Exact request scheduling depends on the operating system; this is not a load test.
 
@@ -256,6 +380,18 @@ The JUnit XML report is generated at:
 ```text
 backend/reports/booksure-tests.xml
 ```
+
+## Frontend Production Build
+
+From the `frontend` directory:
+
+```powershell
+npm run build
+```
+
+This runs the TypeScript build checks and creates the Vite production output in `frontend/dist`.
+
+A successful build does not deploy the application.
 
 ## Continuous Integration
 
@@ -273,7 +409,9 @@ The workflow:
 4. Uploads the JUnit XML report.
 5. Installs frontend dependencies and builds the frontend.
 
-Push-triggered and manually triggered runs have passed. Check the workflow badge or Actions tab for the latest commit's result.
+The organiser dashboard update passed CI for commit `4b9bf27`.
+
+Check the workflow badge or Actions tab for the latest commit's result.
 
 The workflow validates tests and the build. It does not deploy the application.
 
@@ -284,9 +422,13 @@ The workflow validates tests and the build. It does not deploy the application.
 - Login tokens are stored in the browser tab's session storage.
 - Logout clears the browser token; server-side token revocation is not implemented.
 - Availability refreshes through polling rather than WebSockets.
+- Organiser statistics refresh manually.
+- Seat layouts cannot be changed after event creation.
 - Event details in booking history reflect the current event record rather than an immutable snapshot.
+- Event changes do not automatically notify existing ticket holders.
+- There is no public organiser application or approval workflow.
 - Database migrations and a dedicated development seed script are pending.
-- Admin event management, email tickets, browser automation, and load testing are pending.
+- Email tickets, browser automation, and load testing are pending.
 - The application has not been deployed.
 
 ## Author
